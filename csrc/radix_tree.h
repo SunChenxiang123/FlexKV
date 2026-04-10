@@ -14,7 +14,7 @@
 
 namespace flexkv {
 
-enum class EvictionPolicy { LRU, LFU, FIFO, MRU, FILO };
+enum class EvictionPolicy { LRU, LFU, FIFO, MRU, FILO, HIERARCHICAL };
 
 inline EvictionPolicy parse_eviction_policy(const std::string &name) {
   if (name == "lru")
@@ -27,10 +27,13 @@ inline EvictionPolicy parse_eviction_policy(const std::string &name) {
     return EvictionPolicy::MRU;
   if (name == "filo")
     return EvictionPolicy::FILO;
+  if (name == "hierarchical")
+    return EvictionPolicy::HIERARCHICAL;
   throw std::invalid_argument(
       "Unknown eviction policy: '" + name +
       "'. "
-      "Supported policies: 'lru', 'lfu', 'fifo', 'mru', 'filo'.");
+      "Supported policies: 'lru', 'lfu', 'fifo', 'mru', 'filo', "
+      "'hierarchical'.");
 }
 
 class CRadixTreeIndex;
@@ -45,6 +48,11 @@ private:
   uint64_t creation_time;
   int hit_count;
   int leaf_vector_index = -1;
+
+  // Hierarchical Heat Propagation (HHP) eviction fields
+  double subtree_heat;       // accumulated heat from child accesses
+  int depth;                 // depth in the radix tree (root = 0)
+  int subtree_access_count;  // total accesses in this subtree
 
   std::deque<int64_t> block_hashes;
   std::deque<int64_t> physical_blocks;
@@ -112,6 +120,45 @@ public:
   void set_leaf_vector_index(int index) { leaf_vector_index = index; }
 
   int get_leaf_vector_index() { return leaf_vector_index; }
+
+  // --- Hierarchical Heat Propagation (HHP) accessors ---
+  double get_subtree_heat() { return subtree_heat; }
+  void set_subtree_heat(double heat) { subtree_heat = heat; }
+
+  int get_depth() { return depth; }
+  void set_depth(int d) { depth = d; }
+
+  int get_subtree_access_count() { return subtree_access_count; }
+  void set_subtree_access_count(int count) { subtree_access_count = count; }
+
+  /**
+   * Propagate heat from this node upward to ancestors.
+   *
+   * When a node is accessed (cache hit), it generates "heat" that propagates
+   * upward. This models the hierarchical data semantics: if children are
+   * frequently accessed, the parent's subtree is "hot" and should be
+   * protected from eviction.
+   *
+   * @param heat_amount   Base heat to add at this node
+   * @param decay_factor  Multiplicative decay per level (0 < decay < 1)
+   * @param max_depth     Maximum levels to propagate upward
+   */
+  void propagate_heat_upward(double heat_amount, double decay_factor,
+                             int max_depth) {
+    subtree_heat += heat_amount;
+    subtree_access_count++;
+
+    auto *ancestor = parent;
+    double current_heat = heat_amount * decay_factor;
+    int levels = 0;
+    while (ancestor != nullptr && levels < max_depth && current_heat > 0.001) {
+      ancestor->subtree_heat += current_heat;
+      ancestor->subtree_access_count++;
+      current_heat *= decay_factor;
+      ancestor = ancestor->get_parent();
+      levels++;
+    }
+  }
 
   void update_time(int hit_reward_seconds) {
     struct timeval now;
@@ -254,20 +301,36 @@ protected:
   int hit_reward_seconds;
   EvictionPolicy eviction_policy;
 
+  // HHP eviction parameters
+  double heat_decay_factor;      // decay per level when propagating heat upward
+  int heat_propagation_depth;    // max levels to propagate
+  double heat_decay_rate;        // time-based decay per second for subtree_heat
+
 public:
   CRadixTreeIndex(int tokens_per_block, int max_num_blocks = 1000000,
                   int hit_reward_seconds = 0,
-                  EvictionPolicy eviction_policy = EvictionPolicy::LRU) {
+                  EvictionPolicy eviction_policy = EvictionPolicy::LRU,
+                  double heat_decay_factor = 0.5,
+                  int heat_propagation_depth = 5,
+                  double heat_decay_rate = 0.1) {
     this->tokens_per_block = tokens_per_block;
     this->max_num_blocks = max_num_blocks;
     this->node_count = 0;
     this->hit_reward_seconds = hit_reward_seconds;
     this->eviction_policy = eviction_policy;
+    this->heat_decay_factor = heat_decay_factor;
+    this->heat_propagation_depth = heat_propagation_depth;
+    this->heat_decay_rate = heat_decay_rate;
 
     root = new CRadixNode(this, true, 0);
+    root->set_depth(0);
     node_list.push_back(root);
     root->set_node_list_it(std::prev(node_list.end()));
   }
+
+  double get_heat_decay_factor() { return heat_decay_factor; }
+  int get_heat_propagation_depth() { return heat_propagation_depth; }
+  double get_heat_decay_rate() { return heat_decay_rate; }
 
   EvictionPolicy get_eviction_policy() { return eviction_policy; }
 

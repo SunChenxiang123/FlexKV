@@ -555,14 +555,20 @@ PYBIND11_MODULE(c_ext, m) {
 
   py::class_<flexkv::CRadixTreeIndex>(m, "CRadixTreeIndex")
       .def(py::init([](int tokens_per_block, unsigned int max_num_blocks,
-                       int hit_reward_seconds, std::string eviction_policy) {
+                       int hit_reward_seconds, std::string eviction_policy,
+                       double heat_decay_factor, int heat_propagation_depth,
+                       double heat_decay_rate) {
              auto policy = flexkv::parse_eviction_policy(eviction_policy);
              return new flexkv::CRadixTreeIndex(
-                 tokens_per_block, max_num_blocks, hit_reward_seconds, policy);
+                 tokens_per_block, max_num_blocks, hit_reward_seconds, policy,
+                 heat_decay_factor, heat_propagation_depth, heat_decay_rate);
            }),
            py::arg("tokens_per_block"), py::arg("max_num_blocks") = 1000000,
            py::arg("hit_reward_seconds") = 0,
-           py::arg("eviction_policy") = "lru")
+           py::arg("eviction_policy") = "lru",
+           py::arg("heat_decay_factor") = 0.5,
+           py::arg("heat_propagation_depth") = 5,
+           py::arg("heat_decay_rate") = 0.1)
       .def("is_empty", &flexkv::CRadixTreeIndex::is_empty)
       .def("reset", &flexkv::CRadixTreeIndex::reset)
       .def("lock", &flexkv::CRadixTreeIndex::lock, py::arg("node"))
@@ -601,7 +607,14 @@ PYBIND11_MODULE(c_ext, m) {
       .def("size", &flexkv::CRadixNode::size)
       .def("has_block_node_ids", &flexkv::CRadixNode::has_block_node_ids)
       .def_property_readonly("parent", &flexkv::CRadixNode::get_parent,
-                             py::return_value_policy::reference);
+                             py::return_value_policy::reference)
+      // HHP accessors
+      .def("get_subtree_heat", &flexkv::CRadixNode::get_subtree_heat)
+      .def("get_depth", &flexkv::CRadixNode::get_depth)
+      .def("get_subtree_access_count",
+           &flexkv::CRadixNode::get_subtree_access_count)
+      .def("get_hit_count", &flexkv::CRadixNode::get_hit_count)
+      .def("get_num_children", &flexkv::CRadixNode::get_num_children);
 
   py::class_<flexkv::CMatchResult, std::shared_ptr<flexkv::CMatchResult>>(
       m, "CMatchResult")

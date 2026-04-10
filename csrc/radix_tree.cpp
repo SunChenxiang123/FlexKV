@@ -44,6 +44,46 @@ static std::optional<HashType> get_hash_safe(
   }
 }
 
+/**
+ * Compute hierarchical eviction priority for a node.
+ *
+ * The Hierarchical Heat Propagation (HHP) algorithm combines:
+ *   1. Recency (LRU-style grace_time as baseline)
+ *   2. Subtree heat: accumulated heat from child accesses propagated upward,
+ *      reflecting that a "hot subtree" should be protected
+ *   3. Depth weight: deeper nodes (leaf content) cost less to reconstruct
+ *      from a cached parent, so they get slightly lower protection
+ *
+ * Higher return value ⇒ more important ⇒ evicted later.
+ */
+static double compute_hierarchical_priority(CRadixNode *node) {
+  auto *idx = node->get_index();
+
+  // Time-decayed subtree heat: heat decays exponentially with time since last access
+  struct timeval now;
+  gettimeofday(&now, nullptr);
+  uint64_t now_us = (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_usec;
+  double seconds_since_access =
+      (double)(now_us - node->get_last_access_time()) / 1000000.0;
+  double decay = std::exp(-idx->get_heat_decay_rate() * seconds_since_access);
+  double effective_heat = node->get_subtree_heat() * decay;
+
+  // Depth weight: root-level (parent) data is more expensive to lose,
+  // deeper nodes can be re-derived from parents more easily.
+  // weight = 1.0 / (1.0 + alpha * depth), alpha = 0.15
+  double depth_weight = 1.0 / (1.0 + 0.15 * node->get_depth());
+
+  // Base priority from recency (LRU-style grace_time, in microseconds)
+  double base_priority = (double)node->get_time();
+
+  // Combined: higher value = more protected from eviction
+  // The heat bonus is normalized by a scale factor so it's comparable
+  // to microsecond timestamps. 1 unit of heat ≈ 1 second of recency bonus.
+  double heat_bonus = effective_heat * 1000000.0;
+
+  return (base_priority + heat_bonus) * depth_weight;
+}
+
 bool CRadixNode::Compare::operator()(CRadixNode *a, CRadixNode *b) {
   auto policy = a->get_index()->get_eviction_policy();
   switch (policy) {
@@ -60,6 +100,9 @@ bool CRadixNode::Compare::operator()(CRadixNode *a, CRadixNode *b) {
       return a->get_last_access_time() < b->get_last_access_time();
     case EvictionPolicy::FILO:
       return a->get_creation_time() < b->get_creation_time();
+    case EvictionPolicy::HIERARCHICAL:
+      return compute_hierarchical_priority(a) >
+             compute_hierarchical_priority(b);
     default:
       return a->get_time() > b->get_time();
   }
@@ -78,6 +121,8 @@ double CRadixNode::get_priority() {
       return -(double)last_access_time;
     case EvictionPolicy::FILO:
       return -(double)creation_time;
+    case EvictionPolicy::HIERARCHICAL:
+      return compute_hierarchical_priority(this);
     default:
       return (double)grace_time;
   }
@@ -94,6 +139,11 @@ CRadixNode::CRadixNode(CRadixTreeIndex *index, bool ready, int lock_cnt, bool en
   this->lease_meta = nullptr;
   this->block_node_ids = nullptr;
   this->hit_count = 0;
+
+  // HHP fields
+  this->subtree_heat = 0.0;
+  this->depth = 0;
+  this->subtree_access_count = 0;
 
   struct timeval now;
   gettimeofday(&now, nullptr);
@@ -134,6 +184,12 @@ CRadixNode *CRadixNode::split(int prefix_length) {
   new_node->set_last_access_time(get_last_access_time());
   new_node->set_creation_time(get_creation_time());
   new_node->set_hit_count(get_hit_count());
+  // Inherit HHP fields: new_node takes the parent's position in the tree
+  new_node->set_subtree_heat(get_subtree_heat());
+  new_node->set_depth(get_depth());
+  new_node->set_subtree_access_count(get_subtree_access_count());
+  // The original node becomes a child, so depth increases by 1
+  set_depth(get_depth() + 1);
   new_node->set_parent(parent);
   get_index()->add_node(new_node);
 
@@ -308,6 +364,8 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   }
 
   new_node->set_parent(last_node);
+  // HHP: set depth = parent depth + 1
+  new_node->set_depth(last_node->get_depth() + 1);
   last_node->set_child(new_node->get_head_hash(), new_node);
 
   add_node(new_node);
@@ -410,9 +468,17 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
   bool has_hashes = true;
   int64_t *token_ids_ptr = nullptr;
 
+  bool is_hierarchical = (eviction_policy == EvictionPolicy::HIERARCHICAL);
+
   while (prefix_blocks_num < num_blocks) {
     if (update_cache_info) {
       current_node->update_time(hit_reward_seconds);
+      // HHP: propagate heat upward when a node is accessed
+      if (is_hierarchical) {
+        double heat = 1.0 + 0.1 * current_node->size(); // heat proportional to block count
+        current_node->propagate_heat_upward(heat, heat_decay_factor,
+                                            heat_propagation_depth);
+      }
     }
 
     // Avoid out-of-bounds when the current node already consumes all remaining blocks.

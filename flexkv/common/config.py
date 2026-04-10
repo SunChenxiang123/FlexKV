@@ -32,6 +32,19 @@ class ModelConfig:
 class CacheConfig:
     tokens_per_block: int = 16
     eviction_policy: str = "lru"
+
+    # Hierarchical Heat Propagation (HHP) eviction parameters
+    heat_decay_factor: float = 0.5       # decay per level when propagating heat upward
+    heat_propagation_depth: int = 5      # max levels to propagate heat
+    heat_decay_rate: float = 0.1         # time-based exponential decay rate (per second)
+
+    # IO-Load-Aware Adaptive Prefetch (ILAP) parameters
+    prefetch_io_low_watermark: float = 0.3   # IO utilization below which aggressive prefetch
+    prefetch_io_high_watermark: float = 0.8  # IO utilization above which prefetch is throttled
+    prefetch_max_depth: int = 3              # max hierarchy depth to prefetch children
+    prefetch_bandwidth_budget_mb: float = 100.0  # MB per prefetch cycle budget
+    prefetch_history_window: int = 1000      # recent accesses to track for pattern learning
+
     enable_cpu: bool = True
     enable_ssd: bool = False
     enable_gds: bool = False # Requires enable_ssd=True
@@ -115,6 +128,18 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     evict_start_threshold=float(os.getenv('FLEXKV_EVICT_START_THRESHOLD', 0.7)),
     hit_reward_seconds=int(os.getenv('FLEXKV_HIT_REWARD_SECONDS', 0)),
     eviction_policy=os.getenv('FLEXKV_EVICTION_POLICY', 'lru'),
+
+    # HHP eviction parameters
+    heat_decay_factor=float(os.getenv('FLEXKV_HEAT_DECAY_FACTOR', 0.5)),
+    heat_propagation_depth=int(os.getenv('FLEXKV_HEAT_PROPAGATION_DEPTH', 5)),
+    heat_decay_rate=float(os.getenv('FLEXKV_HEAT_DECAY_RATE', 0.1)),
+
+    # ILAP prefetch parameters
+    prefetch_io_low_watermark=float(os.getenv('FLEXKV_PREFETCH_IO_LOW_WATERMARK', 0.3)),
+    prefetch_io_high_watermark=float(os.getenv('FLEXKV_PREFETCH_IO_HIGH_WATERMARK', 0.8)),
+    prefetch_max_depth=int(os.getenv('FLEXKV_PREFETCH_MAX_DEPTH', 3)),
+    prefetch_bandwidth_budget_mb=float(os.getenv('FLEXKV_PREFETCH_BANDWIDTH_BUDGET_MB', 100.0)),
+    prefetch_history_window=int(os.getenv('FLEXKV_PREFETCH_HISTORY_WINDOW', 1000)),
 
     enable_mps=bool(int(os.getenv('FLEXKV_ENABLE_MPS', 1))),
 

@@ -31,6 +31,9 @@ from flexkv.cache.redis_meta import RedisMeta, dist_available
 from flexkv.cache.mempool import Mempool
 from flexkv.cache.radixtree import RadixTreeIndex, RadixNode, MatchResult
 from flexkv.cache.transfer_pattern import add_virtal_op_for_mutiple_finished_ops
+from flexkv.cache.adaptive_prefetch import (
+    IOLoadMonitor, AccessPatternTracker, AdaptivePrefetchEngine,
+)
 from flexkv.common.block import SequenceMeta
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV
 from flexkv.common.transfer import (
@@ -42,7 +45,7 @@ from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.metrics import FlexKVMetricsCollector, init_global_collector, get_global_collector
 
 DEVICE_TYPE: List[str] = ['CPU', 'GPU', 'SSD', 'REMOTE']
-_VALID_EVICTION_POLICIES = {'lru', 'lfu', 'fifo', 'mru', 'filo'}
+_VALID_EVICTION_POLICIES = {'lru', 'lfu', 'fifo', 'mru', 'filo', 'hierarchical'}
 
 class CacheEngineAccel:
     def __init__(self,
@@ -475,9 +478,37 @@ class GlobalCacheEngine:
             lambda request_id: (TransferOpGraph.create_empty_graph(), [], {}, {}, {}, 0)
         self._empty_put_return: Callable[[int], Tuple[TransferOpGraph, List[int], Dict, Dict, Dict, int, int]] = \
             lambda request_id: (TransferOpGraph.create_empty_graph(), [], {}, {}, {}, 0, 0)
-        
+
+        # --- ILAP: IO-Load-Aware Adaptive Prefetch ---
+        self.io_monitor = IOLoadMonitor()
+        self.pattern_tracker = AccessPatternTracker(
+            history_window=cache_config.prefetch_history_window,
+        )
+        # prefetch_fn will be set later via set_prefetch_fn() by KVTaskEngine
+        self._prefetch_fn = None
+        self.adaptive_prefetch: Optional[AdaptivePrefetchEngine] = None
+
         # Update initial mempool stats
         self._update_mempool_metrics()
+
+    def set_prefetch_fn(self, prefetch_fn: Callable) -> None:
+        """Wire the prefetch function (typically KVTaskEngine.prefetch_async)
+        to enable the ILAP adaptive prefetch engine."""
+        self._prefetch_fn = prefetch_fn
+        self.adaptive_prefetch = AdaptivePrefetchEngine(
+            io_monitor=self.io_monitor,
+            pattern_tracker=self.pattern_tracker,
+            prefetch_fn=prefetch_fn,
+            io_low_watermark=self.cache_config.prefetch_io_low_watermark,
+            io_high_watermark=self.cache_config.prefetch_io_high_watermark,
+            max_depth=self.cache_config.prefetch_max_depth,
+            bandwidth_budget_bytes=int(
+                self.cache_config.prefetch_bandwidth_budget_mb * 1024 * 1024
+            ),
+            token_size_bytes=self.model_config.token_size_in_bytes,
+            tokens_per_block=self.cache_config.tokens_per_block,
+        )
+        flexkv_logger.info("ILAP: Adaptive prefetch engine initialized")
 
     def start(self) -> None:
         if self.cpu_cache_engine and self.cache_config.enable_p2p_cpu:
@@ -851,6 +882,25 @@ class GlobalCacheEngine:
         else:
             cpu_matched_result, ssd_matched_result = self.match_local(sequence_meta, temp_cache_strategy)
 
+        # ILAP: On cache hit, trigger adaptive prefetch for child nodes
+        if (self.adaptive_prefetch is not None and
+                cpu_matched_result.num_ready_matched_blocks > 0):
+            try:
+                sequence_meta.gen_hashes()
+                node = cpu_matched_result.last_ready_node
+                depth = 0
+                if node is not None:
+                    try:
+                        depth = node.get_depth()
+                    except (AttributeError, RuntimeError):
+                        pass
+                self.adaptive_prefetch.on_cache_hit(
+                    block_hashes=sequence_meta.block_hashes[:cpu_matched_result.num_ready_matched_blocks],
+                    node=node,
+                    depth=depth,
+                )
+            except Exception as e:
+                flexkv_logger.debug(f"ILAP: Prefetch trigger skipped: {e}")
 
         # DEBUG: Log GET operation with hash info
         #if len(sequence_meta.block_hashes) > 0:
